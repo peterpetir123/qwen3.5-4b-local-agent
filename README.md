@@ -129,12 +129,23 @@ cache-type-v = q8_0
 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
 ```
 
-### Panduan Cepat Memilih Nilai Sesuai RAM
-| RAM Laptop | Rekomendasi `ctx-size` | `KV Cache` | Catatan |
+### Panduan Cepat Memilih `ctx` & `KV Cache` Optimal
+
+#### A. Tanpa GPU (CPU-Only — Berdasarkan RAM Sistem)
+| RAM Sistem | Rekomendasi `ctx-size` | `KV Cache` | Catatan |
 |---|---|---|---|
-| **8 GB (ketat / browser buka)** | `3072 – 4096` | `q8_0` (`flash-attn on`) | Paling cepat (`~7.9–10.5 t/s`), hemat RAM (~4.0 GB) |
+| **8 GB (sambil buka browser/IDE)** | `3072 – 4096` | `q8_0` (`flash-attn on`) | Paling cepat (`~7.9–10.5 t/s`), hemat RAM (~4.0 GB) |
 | **8 GB (terminal fokus)** | `8192` | `q8_0` (`flash-attn on`) | Default repo ini (~4.9 GB RAM, lega untuk tool calling) |
-| **16 GB+** | `16384 – 32768` | `q8_0` atau `f16` | Bebas swap untuk baca file kode sangat panjang |
+| **16 GB** | `16384 – 32768` | `q8_0` (`flash-attn on`) | Aman dari swap untuk baca file kode & sesi panjang |
+| **32 GB+** | `32768 – 65536` | `q8_0` atau `f16` | Konteks sangat panjang tanpa khawatir memori |
+
+#### B. Dengan GPU (Berdasarkan VRAM — tambahkan `-ngl 99` di `llama-server`)
+| VRAM GPU | Rekomendasi `ctx-size` | `KV Cache` | Catatan |
+|---|---|---|---|
+| **4 GB VRAM** | `4096 – 8192` | `q8_0` (`flash-attn on`) | Bobot model `2.51 GiB` muat penuh di VRAM, sisa ~1.5 GB untuk KV Cache |
+| **6 GB VRAM** | `16384` | `q8_0` (`flash-attn on`) | Lega untuk coding & multi-turn agent |
+| **8 GB VRAM** | `32768` | `q8_0` (`flash-attn on`) | Sangat nyaman untuk konteks panjang di VRAM penuh |
+| **12 GB+ VRAM** | `32768 – 65536` | `f16` atau `q8_0` | Presisi penuh `f16` tanpa kompromi memori |
 
 ---
 
