@@ -90,7 +90,55 @@ ollama run qwen3.5-4b-local
 
 ---
 
-## 4. Hasil Verifikasi & Perbandingan Jujur (Laptop Intel Core i5-1135G7 · RAM 7.6 GiB · 0 GPU)
+## 4. Apa Itu `ctx` (Context Window) & `KV Cache`, Fungsinya, dan Cara Setting-nya
+
+### Apa Itu & Apa Fungsinya untuk AI Kita?
+- **`ctx` (*Context Window* / `--ctx-size`)** adalah **kapasitas ingatan jangka pendek** AI dalam satu sesi (total gabungan *system prompt* + skema tool + riwayat chat + jawaban yang sedang ditulis).
+  - **Fungsinya**: Makin besar `ctx`, makin panjang percakapan atau file kode yang bisa dibaca AI sekaligus tanpa "lupa" bagian awal.
+  - **Trade-off**: `ctx` lebih besar memakai lebih banyak RAM.
+- **`KV Cache` (*Key-Value Cache* / `--cache-type-k` & `--cache-type-v`)** adalah **memori sementara** yang menyimpan hasil perhitungan token-token sebelumnya agar AI **tidak perlu menghitung ulang seluruh percakapan dari awal** setiap kali mengetik 1 kata baru.
+  - **Fungsinya**: Mempercepat respon secara drastis (terutama di giliran chat ke-2 dst.), sekaligus **menghemat RAM hingga ~50%** bila dikompresi dari `f16` (16-bit) ke **`q8_0` (8-bit)** dengan penurunan kualitas yang nyaris nol.
+  - **Keunggulan Qwen 3.5**: 75% layer (24/32) adalah *Gated DeltaNet* (memori konstan), hanya 25% layer (8/32) yang memakai KV Cache — sehingga `ctx = 8192` + `q8_0` tetap ringan di laptop RAM 8 GB.
+  - *(Catatan: di `llama.cpp`, mengaktifkan `cache-type-v = q8_0` mewajibkan `flash-attn = on`.)*
+
+### Cara Setting `ctx` & `KV Cache`
+
+**1. Di `llama-server` (CLI):**
+```bash
+llama-server -m Qwen3.5-4B-HauhauCS-Aggressive-Q4_K_M.gguf \
+  --ctx-size 8192 \
+  --flash-attn on \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0
+```
+
+**2. Di `models.ini` (Router / Multi-Model):**
+```ini
+[Qwen3.5-4B]
+model = /path/to/Qwen3.5-4B-HauhauCS-Aggressive-Q4_K_M.gguf
+ctx-size = 8192
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+```
+
+**3. Di `Ollama`:**
+- Atur `ctx` di `Modelfile`: `PARAMETER num_ctx 8192`
+- Atur `KV Cache` lewat *environment variable* sebelum menjalankan `ollama serve`:
+```bash
+OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
+```
+
+### Panduan Cepat Memilih Nilai Sesuai RAM
+| RAM Laptop | Rekomendasi `ctx-size` | `KV Cache` | Catatan |
+|---|---|---|---|
+| **8 GB (ketat / browser buka)** | `3072 – 4096` | `q8_0` (`flash-attn on`) | Paling cepat (`~7.9–10.5 t/s`), hemat RAM (~4.0 GB) |
+| **8 GB (terminal fokus)** | `8192` | `q8_0` (`flash-attn on`) | Default repo ini (~4.9 GB RAM, lega untuk tool calling) |
+| **16 GB+** | `16384 – 32768` | `q8_0` atau `f16` | Bebas swap untuk baca file kode sangat panjang |
+
+---
+
+## 5. Hasil Verifikasi & Perbandingan Jujur (Laptop Intel Core i5-1135G7 · RAM 7.6 GiB · 0 GPU)
 
 | Metrik | `Qwen3.5-9B` Shrunk (`IQ2_M`) | **`Qwen3.5-4B` (`Q4_K_M` + `rusdi`)** |
 |---|---|---|
@@ -107,7 +155,7 @@ ollama run qwen3.5-4b-local
 
 ---
 
-## 5. Lisensi & Kredit
+## 6. Lisensi & Kredit
 - **Lisensi**: `Apache-2.0` (mengikuti lisensi arsitektur Qwen 3.5).
 - **Model Dasar**: Qwen Team (`Qwen3.5-4B`) & upstream `Qwen3.5-4B-Uncensored-HauhauCS-Aggressive`.
 - **Kuantisasi, Harness `rusdi`, Tool Calling & Anti-Loop**: [PeterPetir](https://github.com/peterpetir123).
