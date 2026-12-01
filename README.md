@@ -1,6 +1,6 @@
-# Qwen3.5-4B Local Agent (`Q4_K_M` + `rusdi` CLI)
+# Qwen3.5-4B Uncensored Local Agent (`Q4_K_M` + `rusdi` CLI)
 
-AI lokal **100% CPU-only** (tanpa GPU terdedikasi, jalan di laptop RAM 8 GB) yang menggabungkan model **`Qwen3.5-4B` (`Q4_K_M`, 2.51 GiB)** dengan harness CLI Rust **`rusdi`** (`2.1 MB`) — dilengkapi **Context Window 8192**, **Native Tool Calling** (`read_file`, `list_dir`, `run_python` sandbox), **3 lapis proteksi Anti-Loop**, serta **pembersih LaTeX instan** untuk terminal.
+AI lokal **100% CPU-only** (tanpa GPU terdedikasi, jalan di laptop RAM 8 GB) yang menggabungkan model **`Qwen3.5-4B Uncensored` (`Q4_K_M`, 2.51 GiB)** dengan harness CLI Rust **`rusdi`** (`2.1 MB`) — dilengkapi **Context Window 8192**, **Native Tool Calling** (`read_file`, `list_dir`, `run_python` sandbox), **3 lapis proteksi Anti-Loop**, serta **pembersih LaTeX instan** untuk terminal.
 
 - **Model GGUF (Hugging Face)**: [PeterPetir/Qwen3.5-4B-Local-Q4KM-GGUF](https://huggingface.co/PeterPetir/Qwen3.5-4B-Local-Q4KM-GGUF)
 - **Portfolio**: [peterpetir123.github.io](https://peterpetir123.github.io)
