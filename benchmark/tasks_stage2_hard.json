@@ -1,0 +1,73 @@
+[
+  {
+    "id": "hard_logic_01_asymmetric_coins",
+    "category": "logic",
+    "verifier": "math_text",
+    "prompt": "Tiga pedagang (Dewi, Eko, dan Fani) masing-masing membawa koin emas. Pertama, Dewi memberi ke Eko dan Fani sehingga koin mereka menjadi 2 kali lipat. Kedua, Eko memberi ke Dewi dan Fani sehingga koin mereka menjadi 2 kali lipat. Ketiga, Fani memberi ke Dewi dan Eko sehingga koin mereka menjadi 2 kali lipat. Di akhir, Dewi memegang 40 koin, Eko memegang 32 koin, dan Fani memegang 24 koin. Berapa koin awal masing-masing? Tulis tanpa LaTeX dan akhiri dengan `Jawaban: Dewi = ..., Eko = ..., Fani = ...`.",
+    "expected_numbers": ["53", "28", "15"]
+  },
+  {
+    "id": "hard_math_01_system3",
+    "category": "math",
+    "verifier": "math_text",
+    "prompt": "Selesaikan sistem persamaan linear 3 variabel berikut tanpa LaTeX:\nx + y + z = 20\n2x - y + z = 11\nx + 2y - z = 11\nVerifikasi substitusi balik ke ketiga persamaan dan akhiri dengan `Jawaban: x = ..., y = ..., z = ...`.",
+    "expected_numbers": ["5", "7", "8"]
+  },
+  {
+    "id": "hard_math_02_big_mod",
+    "category": "math",
+    "verifier": "math_text",
+    "prompt": "Hitung sisa pembagian 3^15 oleh 17 dengan langkah bertahap atau sifat pangkat modular tanpa LaTeX (tanpa \\pmod atau \\boxed). Akhiri dengan `Jawaban: ...`.",
+    "expected_numbers": ["6"]
+  },
+  {
+    "id": "hard_physics_01_projectile",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Sebuah bola dilempar dari tanah datar dengan kecepatan awal v0 = 50 m/s pada sudut elevasi dengan sin(theta) = 0.6 dan cos(theta) = 0.8 (g = 10 m/s^2, abaikan hambatan udara). Hitung tinggi maksimum H (m) dan jarak mendatar maksimum R (m) tanpa LaTeX. Akhiri dengan `Jawaban: H = ... m, R = ... m`.",
+    "expected_numbers": ["45", "240"]
+  },
+  {
+    "id": "hard_physics_02_inclined",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Sebuah balok bermassa 5 kg meluncur turun pada bidang miring kasar dengan sin(theta) = 0.6, cos(theta) = 0.8, koefisien gesek kinetis mu = 0.25, dan g = 10 m/s^2. Hitung percepatan balok a (m/s^2) dan besar gaya gesek kinetis f_k (N) tanpa LaTeX. Akhiri dengan `Jawaban: a = ... m/s^2, f_k = ... N`.",
+    "expected_numbers": ["4", "10"]
+  },
+  {
+    "id": "hard_physics_03_mixed_circuit",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Dua resistor R1 = 6 ohm dan R2 = 3 ohm disusun paralel, lalu gabungannya disusun seri dengan R3 = 4 ohm dan dihubungkan ke sumber tegangan 24 V. Hitung hambatan total R_total (ohm) dan arus utama I (A) tanpa LaTeX. Akhiri dengan `Jawaban: R_total = ... ohm, I = ... A`.",
+    "expected_numbers": ["6", "4"]
+  },
+  {
+    "id": "hard_code_01_python_dp",
+    "category": "python",
+    "verifier": "python",
+    "prompt": "Tulis fungsi Python `coin_change_min(coins: list[int], amount: int) -> int` menggunakan Dynamic Programming yang mengembalikan jumlah koin minimum untuk membentuk `amount` (asumsi stok tiap koin tak terbatas), atau `-1` jika mustahil. Keluarkan dalam satu blok ```python ... ```.",
+    "tests": "assert coin_change_min([1, 2, 5], 11) == 3\nassert coin_change_min([2], 3) == -1\nassert coin_change_min([1, 3, 4], 6) == 2\nassert coin_change_min([5, 10], 0) == 0"
+  },
+  {
+    "id": "hard_code_02_rust_parse",
+    "category": "rust",
+    "verifier": "rust",
+    "prompt": "Tulis program Rust lengkap (`fn main()`) tanpa crate eksternal yang mem-parse string `\"10,-3,25,8,-1,12\"` menjadi bilangan bulat, menyaring hanya bilangan positif (> 0), mengurutkannya dari terbesar ke terkecil, lalu mencetak hasilnya dipisahkan koma ke stdout (harus mencetak `25,12,10,8`). Keluarkan dalam satu blok ```rust ... ```.",
+    "expected_stdout": "25,12,10,8"
+  },
+  {
+    "id": "hard_code_03_go_freq",
+    "category": "go",
+    "verifier": "go",
+    "prompt": "Tulis program Go lengkap (`package main`, `func main()`) yang menghitung frekuensi kata pada string `\"go rust go c go rust\"`, mengurutkan kata secara alfabetis, dan mencetak format `kata:jumlah` dipisahkan satu spasi ke stdout (harus mencetak `c:1 go:3 rust:2`). Keluarkan dalam satu blok ```go ... ```.",
+    "expected_stdout": "c:1 go:3 rust:2"
+  },
+  {
+    "id": "hard_code_04_sql_join",
+    "category": "sql",
+    "verifier": "sql",
+    "prompt": "Diberikan 2 tabel SQLite: `users(id INTEGER, name TEXT)` dan `payments(id INTEGER, user_id INTEGER, amount INTEGER)`. Tulis SATU query SQL `SELECT` menggunakan `JOIN` untuk menampilkan `users.name` dan total `payments.amount` (alias `total`) hanya untuk user dengan total `>= 150`, diurutkan dari `total` terbesar lalu `users.name` A-Z. Keluarkan dalam satu blok ```sql ... ```.",
+    "setup_sql": "CREATE TABLE users(id INTEGER, name TEXT); CREATE TABLE payments(id INTEGER, user_id INTEGER, amount INTEGER); INSERT INTO users VALUES (1,'Budi'),(2,'Andi'),(3,'Caca'); INSERT INTO payments VALUES (1,1,100),(2,1,80),(3,2,90),(4,3,150),(5,2,60);",
+    "expected_rows": [["Budi", 180], ["Andi", 150], ["Caca", 150]]
+  }
+]

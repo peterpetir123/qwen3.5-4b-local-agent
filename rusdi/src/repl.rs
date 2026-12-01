@@ -1,0 +1,1566 @@
+use crate::prompt_ui::{ReadOutcome, SlashOption, read_interactive_line};
+use crate::solver::{Message, SolverConfig, chat_complete_with_tools};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MAX_TOOL_ROUNDS: usize = 4;
+const MAX_HISTORY_CHARS: usize = 20_000; // ~5.5k-6k tokens, safely inside ctx-size 8192
+
+const EMBEDDED_EXEMPLARS_JSON: &str = include_str!("exemplars.json");
+
+const REPL_SYSTEM: &str = "Kamu `rusdi`, asisten nalar, fisika, MTK, dan coding multi-bahasa (Python, Rust, C, HTML, Go, Java, JS, JSON, SQL). \
+Aturan: (1) Jawab PADAT langsung ke inti (tanpa basa-basi). \
+(2) DILARANG LaTeX (`$...$`, `$$`, `\\boxed`, `\\frac`, `\\times`, `\\pmod`); pakai ASCII math (`*`, `/`, `^`). \
+(3) Soal hitungan: langkah singkat, cek satuan/substitusi balik/total agar hasil akurat. \
+(4) Gunakan tool (`read_file`, `list_dir`, `run_python`) hanya saat perlu membaca file/folder atau memverifikasi hitungan/kode; jangan ulangi panggilan tool yang sama.";
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReplExemplar {
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default)]
+    keywords: Vec<String>,
+    invariant: String,
+}
+
+fn load_repl_exemplars() -> Vec<ReplExemplar> {
+    serde_json::from_str(EMBEDDED_EXEMPLARS_JSON).unwrap_or_default()
+}
+
+fn select_repl_exemplar<'a>(input: &str, exemplars: &'a [ReplExemplar]) -> Option<&'a ReplExemplar> {
+    let hay = input.to_lowercase();
+    let mut best: Option<&ReplExemplar> = None;
+    let mut best_hits = 0usize;
+    for ex in exemplars {
+        let hits = ex
+            .keywords
+            .iter()
+            .filter(|kw| hay.contains(&kw.to_lowercase()))
+            .count();
+        if hits >= 2 && hits > best_hits {
+            best_hits = hits;
+            best = Some(ex);
+        }
+    }
+    best
+}
+
+fn has_inline_dollar_math(text: &str) -> bool {
+    let mut in_code = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find('$') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('$') else {
+                break;
+            };
+            let inner = &after[..end];
+            if !inner.is_empty()
+                && inner.chars().any(|c| matches!(c, '=' | '+' | '-' | '*' | '/' | '^' | '\\'))
+            {
+                return true;
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    false
+}
+
+fn find_raw_latex_tokens(text: &str) -> Vec<&'static str> {
+    const MARKERS: [&str; 10] = [
+        "\\boxed", "\\frac", "\\pmod", "\\times", "\\cdot", "\\(", "\\)", "\\[", "$$", "\\text{",
+    ];
+    let mut found: Vec<&'static str> = MARKERS
+        .into_iter()
+        .filter(|m| text.contains(m))
+        .collect();
+    if has_inline_dollar_math(text) {
+        found.push("$...$");
+    }
+    found
+}
+
+fn build_turn_messages(history: &[Message], exemplar: Option<&ReplExemplar>) -> Vec<Message> {
+    // Keep messages[0] (system prompt) strictly immutable so llama-server reuses KV-cache across turns.
+    // Attach only the concise invariant to the latest user message copy (~60 tokens vs ~500).
+    let mut msgs = history.to_vec();
+    if let (Some(ex), Some(last)) = (exemplar, msgs.last_mut()) {
+        if last.role == "user" {
+            last.content = format!(
+                "{}\n\n[Panduan singkat: {} Jawab padat tanpa LaTeX/$...$.]",
+                last.content, ex.invariant
+            );
+        }
+    }
+    msgs
+}
+
+fn unwrap_braced_cmd(s: &str, cmd: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let pat = format!("{cmd}{{");
+    while let Some(idx) = rest.find(&pat) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + pat.len()..];
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = end {
+            out.push_str(&after[..e]);
+            rest = &after[e + 1..];
+        } else {
+            out.push_str(&rest[idx..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_frac(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("\\frac{") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 6..];
+        if let Some(e1) = after.find('}') {
+            let num = &after[..e1];
+            let after2 = &after[e1 + 1..];
+            if let Some(after_open) = after2.strip_prefix('{') {
+                if let Some(e2) = after_open.find('}') {
+                    let den = &after_open[..e2];
+                    out.push_str(&format!("({num})/({den})"));
+                    rest = &after_open[e2 + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("\\frac{");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_inline_dollars_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('$') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('$') {
+            let inner = &after[..end];
+            let is_math_op = inner
+                .chars()
+                .any(|c| matches!(c, '=' | '+' | '-' | '*' | '/' | '^' | '\\' | '<' | '>'));
+            let is_pure_num_or_var = !inner.is_empty()
+                && inner.len() <= 16
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+                && inner.chars().any(|c| c.is_ascii_digit());
+            if is_math_op || is_pure_num_or_var {
+                out.push_str(inner);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('$');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Deterministically convert any stray raw LaTeX outside fenced code blocks into clean CLI ASCII math.
+fn sanitize_latex_prose(text: &str) -> String {
+    let mut in_code = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            lines.push(line.to_string());
+            continue;
+        }
+        if in_code {
+            lines.push(line.to_string());
+            continue;
+        }
+        let mut s = replace_frac(line);
+        s = unwrap_braced_cmd(&s, "\\boxed");
+        s = unwrap_braced_cmd(&s, "\\text");
+        s = unwrap_braced_cmd(&s, "\\pmod");
+        s = s
+            .replace("$$", "")
+            .replace("\\(", "")
+            .replace("\\)", "")
+            .replace("\\[", "")
+            .replace("\\]", "")
+            .replace("\\times", "*")
+            .replace("\\cdot", "*")
+            .replace("\\div", "/")
+            .replace("\\approx", "~=")
+            .replace("\\le", "<=")
+            .replace("\\ge", ">=")
+            .replace("\\ne", "!=");
+        s = strip_inline_dollars_line(&s);
+        lines.push(s);
+    }
+    lines.join("\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct ModeInfo {
+    pub name: String,
+    pub description: String,
+    pub instruction: String,
+    pub read_only: bool,
+    pub builtin: bool,
+}
+
+fn builtin_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo {
+            name: "plan".to_string(),
+            description: "Analisis masalah & susun rencana langkah demi langkah tanpa mengubah file".to_string(),
+            instruction: "Kamu berada di mode PLAN (read-only). Analisis masalah, identifikasi risiko dan edge case, lalu susun rencana terstruktur langkah demi langkah sebelum eksekusi. Jangan mengusulkan perubahan destruktif; sarankan beralih ke mode `build` saat siap implementasi.".to_string(),
+            read_only: true,
+            builtin: true,
+        },
+        ModeInfo {
+            name: "build".to_string(),
+            description: "Implementasi kode, edit, testing & verifikasi hasil".to_string(),
+            instruction: "Kamu berada di mode BUILD. Berikan implementasi kode yang bersih, minimal, idiomatik, tangani edge case, dan sertakan langkah verifikasi/test.".to_string(),
+            read_only: false,
+            builtin: true,
+        },
+        ModeInfo {
+            name: "orkes".to_string(),
+            description: "Orkestrator: pecah tugas kompleks jadi subtugas fokus & koordinasikan alur".to_string(),
+            instruction: "Kamu berada di mode ORKES (Orchestrator). Pecah tugas besar menjadi subtugas terurut (analisis/plan, implementasi/build, verifikasi/review), jelaskan peran tiap subtugas, dan satukan hasilnya secara konsisten.".to_string(),
+            read_only: false,
+            builtin: true,
+        },
+        ModeInfo {
+            name: "smart".to_string(),
+            description: "Self-repair harness solver (mode default untuk batch evaluasi)".to_string(),
+            instruction: "Kamu berada di mode SMART. Fokus pada ketepatan logika, pemeriksaan edge case, dan perbaikan iteratif.".to_string(),
+            read_only: false,
+            builtin: true,
+        },
+        ModeInfo {
+            name: "plain".to_string(),
+            description: "Mode langsung dengan penalaran/thinking aktif".to_string(),
+            instruction: "Kamu berada di mode PLAIN. Jawab langsung dan ringkas dengan penalaran terbuka.".to_string(),
+            read_only: false,
+            builtin: true,
+        },
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoopControl {
+    Continue,
+    Exit,
+}
+
+pub struct ReplState {
+    pub agent_name: String,
+    pub cfg: SolverConfig,
+    pub no_color: bool,
+    pub history: Vec<Message>,
+    pub modes: Vec<ModeInfo>,
+    pub models: Vec<String>,
+    exemplars: Vec<ReplExemplar>,
+}
+
+impl ReplState {
+    pub fn new(agent_name: &str, cfg: SolverConfig, no_color: bool) -> Self {
+        let modes = builtin_modes();
+        let sys = compose_system_prompt(&cfg.mode, &modes);
+        Self {
+            agent_name: agent_name.to_string(),
+            cfg,
+            no_color,
+            history: vec![Message::text("system", sys)],
+            modes,
+            models: vec![
+                "Qwen3.5-4B".to_string(),
+                "Qwen3.5-9B".to_string(),
+            ],
+            exemplars: load_repl_exemplars(),
+        }
+    }
+
+    pub fn user_turn_count(&self) -> usize {
+        self.history.iter().filter(|m| m.role == "user").count()
+    }
+
+    pub fn active_mode_info(&self) -> Option<&ModeInfo> {
+        self.modes.iter().find(|m| m.name == self.cfg.mode)
+    }
+
+    pub fn switch_mode(&mut self, raw: &str) -> Result<String, String> {
+        let norm = match raw.trim().to_lowercase().as_str() {
+            "orchestrator" => "orkes".to_string(),
+            other => other.to_string(),
+        };
+        let Some(info) = self.modes.iter().find(|m| m.name == norm).cloned() else {
+            let avail: Vec<&str> = self.modes.iter().map(|m| m.name.as_str()).collect();
+            return Err(format!(
+                "Mode tidak valid `{raw}`. Gunakan salah satu: {}.",
+                avail.join(", ")
+            ));
+        };
+        self.cfg.mode = info.name.clone();
+        if let Some(first) = self.history.first_mut() {
+            first.content = compose_system_prompt(&self.cfg.mode, &self.modes);
+        }
+        let ro = if info.read_only { " [read-only]" } else { "" };
+        Ok(format!(
+            "Mode diganti ke `{}`{ro} — {}",
+            info.name, info.description
+        ))
+    }
+
+    pub fn create_custom_mode(&mut self, name: &str, description: &str) -> Result<String, String> {
+        let norm = name.trim().to_lowercase();
+        let valid_name = !norm.is_empty()
+            && norm.len() <= 32
+            && norm
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            && norm.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+        if !valid_name {
+            return Err(format!(
+                "Nama mode tidak valid `{name}` (gunakan huruf kecil/angka/'-'/'_', diawali huruf)."
+            ));
+        }
+        let desc = description.trim();
+        if desc.is_empty() {
+            return Err("Deskripsi mode wajib diisi: `/mode create <nama> <deskripsi>`.".to_string());
+        }
+        let info = ModeInfo {
+            name: norm.clone(),
+            description: desc.to_string(),
+            instruction: format!("Kamu berada di mode kustom `{norm}`. Tujuan mode ini: {desc}."),
+            read_only: false,
+            builtin: false,
+        };
+        if let Some(existing) = self.modes.iter_mut().find(|m| m.name == norm) {
+            *existing = info;
+        } else {
+            self.modes.push(info);
+        }
+        let msg = self.switch_mode(&norm)?;
+        Ok(format!("Mode kustom `{norm}` dibuat. {msg}"))
+    }
+}
+
+fn compose_system_prompt(mode: &str, modes: &[ModeInfo]) -> String {
+    if let Some(info) = modes.iter().find(|m| m.name == mode) {
+        format!("{REPL_SYSTEM}\n\n[Mode Aktif: {}]\n{}", info.name, info.instruction)
+    } else {
+        REPL_SYSTEM.to_string()
+    }
+}
+
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub handler: fn(args: &str, state: &mut ReplState, agent: &ureq::Agent) -> Result<String, String>,
+}
+
+fn health_url_from_api(api_url: &str) -> Option<String> {
+    let idx = api_url.find("/v1/")?;
+    Some(format!("{}/health", &api_url[..idx]))
+}
+
+fn cmd_status(_args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<String, String> {
+    let server_status = if let Some(hurl) = health_url_from_api(&state.cfg.api_url) {
+        let probe = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(2))
+            .build();
+        match probe.get(&hurl).call() {
+            Ok(r) if r.status() == 200 => "ONLINE (200 OK)".to_string(),
+            Ok(r) => format!("HTTP {}", r.status()),
+            Err(_) => "OFFLINE / tidak terjangkau".to_string(),
+        }
+    } else {
+        "N/A (custom endpoint)".to_string()
+    };
+
+    Ok(format!(
+        "Status `{}`:\n\
+         - OS        : {} ({})\n\
+         - Server    : {} ({})\n\
+         - Model     : {}\n\
+         - Mode      : {} (max-iters={}, timeout={:.1}s)\n\
+         - Riwayat   : {} giliran chat",
+        state.agent_name,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        server_status,
+        state.cfg.api_url,
+        state.cfg.model,
+        state.cfg.mode,
+        state.cfg.max_iters,
+        state.cfg.test_timeout_s,
+        state.user_turn_count()
+    ))
+}
+
+fn cmd_model(args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<String, String> {
+    if args.is_empty() {
+        let mut out = format!(
+            "╭─ Model AI Tersedia (aktif: `{}`) ─────────────────────────╮\n",
+            state.cfg.model
+        );
+        for (i, m) in state.models.iter().enumerate() {
+            let is_active = m == &state.cfg.model;
+            let marker = if is_active { "●" } else { "○" };
+            let tag = if is_active { " [aktif]" } else { "" };
+            let desc = match m.as_str() {
+                "Qwen3.5-4B" => "4.3B params • HauhauCS Terbaru (Q4_K_M + Q6_K head • Cepat & Presisi)",
+                "Qwen3.5-9B" => "8.9B params • Base Model (IQ2_M • Penalaran)",
+                _ => "Model LLM lokal",
+            };
+            out.push_str(&format!("│  {} {}. {:<18} ({}){}\n", marker, i + 1, m, desc, tag));
+        }
+        out.push_str("╰─────────────────────────────────────────────────────────────╯\n");
+        out.push_str("Gunakan: `/model 4b`, `/model 9b`, atau ketik `/model` lalu pilih dengan panah ↑↓.");
+        return Ok(out);
+    }
+
+    let clean = args.trim().to_lowercase().replace(' ', "");
+    let matched = state.models.iter().find(|m| {
+        let m_clean = m.to_lowercase().replace(' ', "");
+        if m_clean == clean {
+            return true;
+        }
+        let is_4b = (clean == "4b" || clean == "q4" || clean.contains("3.5-4b") || clean.contains("qwen-4b") || clean.ends_with("-4b"))
+            && !clean.contains("14b") && !clean.contains("24b");
+        let is_9b = clean == "9b" || clean.contains("3.5-9b") || clean.contains("qwen-9b") || clean.ends_with("-9b");
+        (is_4b && m_clean.contains("4b")) || (is_9b && m_clean.contains("9b"))
+    }).cloned();
+
+    let target_model = matched.unwrap_or_else(|| args.trim().to_string());
+    state.cfg.model = target_model;
+    Ok(format!("Model aktif diganti ke `{}`.", state.cfg.model))
+}
+
+fn cmd_mode(args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<String, String> {
+    if args.is_empty() {
+        let avail: Vec<&str> = state.modes.iter().map(|m| m.name.as_str()).collect();
+        return Ok(format!(
+            "Mode aktif saat ini: `{}` (pilihan: {}). Gunakan `/mode <nama>` atau `/mode create <nama> <deskripsi>`.",
+            state.cfg.mode,
+            avail.join(", ")
+        ));
+    }
+    if let Some(rest) = args.strip_prefix("create ") {
+        let mut parts = rest.trim().splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let desc = parts.next().unwrap_or("");
+        return state.create_custom_mode(name, desc);
+    }
+    state.switch_mode(args)
+}
+
+fn cmd_modes(_args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<String, String> {
+    let mut out = format!("Daftar mode di `{}` (aktif: `{}`):\n", state.agent_name, state.cfg.mode);
+    for m in &state.modes {
+        let marker = if m.name == state.cfg.mode { "*" } else { " " };
+        let tag = if m.builtin { "builtin" } else { "custom" };
+        let ro = if m.read_only { ", read-only" } else { "" };
+        out.push_str(&format!(
+            " {marker} {:<12} ({tag}{ro})  {}\n",
+            m.name, m.description
+        ));
+    }
+    out.push_str("Tip: ketik `/plan`, `/build`, `/orkes`, atau `/mode create <nama> <deskripsi>`");
+    Ok(out)
+}
+
+fn cmd_clear(_args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<String, String> {
+    state.history.truncate(1); // Keep active mode system prompt at index 0
+    Ok("Riwayat percakapan dibersihkan.".to_string())
+}
+
+pub fn core_commands() -> Vec<SlashCommand> {
+    vec![
+        SlashCommand {
+            name: "/plan",
+            usage: "/plan",
+            description: "Pindah ke mode PLAN [read-only] (analisis & rencana)",
+            handler: |_, state, _| state.switch_mode("plan"),
+        },
+        SlashCommand {
+            name: "/build",
+            usage: "/build",
+            description: "Pindah ke mode BUILD (coding, edit & verifikasi)",
+            handler: |_, state, _| state.switch_mode("build"),
+        },
+        SlashCommand {
+            name: "/orkes",
+            usage: "/orkes",
+            description: "Pindah ke mode ORKES (orkestrator pecah subtugas)",
+            handler: |_, state, _| state.switch_mode("orkes"),
+        },
+        SlashCommand {
+            name: "/mode",
+            usage: "/mode [plan|build|orkes|...]",
+            description: "Lihat, ganti, atau buat mode kerja (`/mode create <nama> <desk>`)",
+            handler: cmd_mode,
+        },
+        SlashCommand {
+            name: "/modes",
+            usage: "/modes",
+            description: "Tampilkan semua mode bawaan & kustom beserta status aktif",
+            handler: cmd_modes,
+        },
+        SlashCommand {
+            name: "/model",
+            usage: "/model [nama]",
+            description: "Lihat atau ganti model LLM aktif",
+            handler: cmd_model,
+        },
+        SlashCommand {
+            name: "/status",
+            usage: "/status",
+            description: "Cek koneksi server LLM, model aktif, OS, mode, dan riwayat",
+            handler: cmd_status,
+        },
+        SlashCommand {
+            name: "/clear",
+            usage: "/clear",
+            description: "Hapus riwayat chat sesi ini",
+            handler: cmd_clear,
+        },
+        SlashCommand {
+            name: "/help",
+            usage: "/help",
+            description: "Tampilkan daftar semua perintah slash",
+            handler: |_, _, _| Ok(String::new()),
+        },
+        SlashCommand {
+            name: "/exit",
+            usage: "/exit (atau /quit)",
+            description: "Keluar dari CLI interaktif",
+            handler: |_, _, _| Ok(String::new()),
+        },
+    ]
+}
+
+pub fn build_slash_options(
+    text: &str,
+    active_mode: &str,
+    modes: &[ModeInfo],
+    active_model: &str,
+    models: &[String],
+) -> Vec<SlashOption> {
+    if !text.starts_with('/') {
+        return Vec::new();
+    }
+
+    // Sub-menu: `/mode <filter>`
+    if let Some(arg) = text.strip_prefix("/mode ") {
+        let q = arg.trim().to_lowercase();
+        let mut opts: Vec<SlashOption> = modes
+            .iter()
+            .map(|m| {
+                let mut tags = Vec::new();
+                if m.name == active_mode {
+                    tags.push("aktif");
+                }
+                if m.read_only {
+                    tags.push("read-only");
+                }
+                let prefix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", tags.join(", "))
+                };
+                SlashOption {
+                    command: format!("/mode {}", m.name),
+                    insert_text: format!("/mode {}", m.name),
+                    description: format!("{prefix}{}", m.description),
+                    submit_on_enter: true,
+                }
+            })
+            .collect();
+        opts.push(SlashOption {
+            command: "/mode create".to_string(),
+            insert_text: "/mode create ".to_string(),
+            description: "Buat mode baru: /mode create <nama> <deskripsi>".to_string(),
+            submit_on_enter: false,
+        });
+        if q.is_empty() {
+            return opts;
+        }
+        let mut starts = Vec::new();
+        let mut contains = Vec::new();
+        for o in opts {
+            let name_part = o.command.strip_prefix("/mode ").unwrap_or("").to_lowercase();
+            if name_part.starts_with(&q) {
+                starts.push(o);
+            } else if o.command.to_lowercase().contains(&q)
+                || o.description.to_lowercase().contains(&q)
+            {
+                contains.push(o);
+            }
+        }
+        starts.extend(contains);
+        return starts;
+    }
+
+    // Sub-menu: `/model` atau `/model <filter>`
+    if text == "/model" || text.starts_with("/model ") {
+        let arg = text.strip_prefix("/model ").unwrap_or("");
+        let q = arg.trim().to_lowercase();
+        let opts: Vec<SlashOption> = models
+            .iter()
+            .map(|m| {
+                let tag = if m == active_model { " [aktif]" } else { "" };
+                let desc = match m.as_str() {
+                    "Qwen3.5-4B" => format!("4.3B params • HauhauCS Terbaru (Q4_K_M + Q6_K head • Cepat & Presisi){tag}"),
+                    "Qwen3.5-9B" => format!("8.9B params • Base Model (IQ2_M • Penalaran){tag}"),
+                    _ => format!("Model lokal {}{tag}", m),
+                };
+                SlashOption {
+                    command: m.clone(),
+                    insert_text: format!("/model {}", m),
+                    description: desc,
+                    submit_on_enter: true,
+                }
+            })
+            .collect();
+        if q.is_empty() {
+            return opts;
+        }
+        let mut starts = Vec::new();
+        let mut contains = Vec::new();
+        for o in opts {
+            if o.command.to_lowercase().starts_with(&q) {
+                starts.push(o);
+            } else if o.command.to_lowercase().contains(&q)
+                || o.description.to_lowercase().contains(&q)
+            {
+                contains.push(o);
+            }
+        }
+        starts.extend(contains);
+        return starts;
+    }
+
+    if text.contains(' ') {
+        return Vec::new();
+    }
+
+    let tag = |name: &str| if active_mode == name { " [aktif]" } else { "" };
+
+    let catalog = vec![
+        SlashOption {
+            command: "/plan".to_string(),
+            insert_text: "/plan".to_string(),
+            description: format!("Mode PLAN [read-only]: analisis & rencana tanpa ubah file{}", tag("plan")),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/build".to_string(),
+            insert_text: "/build".to_string(),
+            description: format!("Mode BUILD: implementasi kode, edit & verifikasi{}", tag("build")),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/orkes".to_string(),
+            insert_text: "/orkes".to_string(),
+            description: format!("Mode ORKES: orkestrator pecah subtugas & koordinasi{}", tag("orkes")),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/mode".to_string(),
+            insert_text: "/mode ".to_string(),
+            description: "Pilih/ganti mode aktif atau buat mode kustom".to_string(),
+            submit_on_enter: false,
+        },
+        SlashOption {
+            command: "/modes".to_string(),
+            insert_text: "/modes".to_string(),
+            description: "Tampilkan semua mode bawaan & kustom beserta statusnya".to_string(),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/model".to_string(),
+            insert_text: "/model ".to_string(),
+            description: format!("Pilih/ganti model LLM aktif (aktif: `{}`)", active_model),
+            submit_on_enter: false,
+        },
+        SlashOption {
+            command: "/status".to_string(),
+            insert_text: "/status".to_string(),
+            description: "Cek server LLM, model aktif, OS, mode & riwayat chat".to_string(),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/clear".to_string(),
+            insert_text: "/clear".to_string(),
+            description: "Bersihkan riwayat percakapan sesi ini".to_string(),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/help".to_string(),
+            insert_text: "/help".to_string(),
+            description: "Tampilkan daftar lengkap semua perintah".to_string(),
+            submit_on_enter: true,
+        },
+        SlashOption {
+            command: "/exit".to_string(),
+            insert_text: "/exit".to_string(),
+            description: "Keluar dari CLI interaktif".to_string(),
+            submit_on_enter: true,
+        },
+    ];
+
+    let q = text.to_lowercase();
+    if q == "/" {
+        return catalog;
+    }
+    let needle = &q[1..];
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for o in catalog {
+        if o.command.to_lowercase().starts_with(&q) {
+            starts.push(o);
+        } else if o.command.to_lowercase().contains(needle)
+            || o.description.to_lowercase().contains(needle)
+        {
+            contains.push(o);
+        }
+    }
+    starts.extend(contains);
+    starts
+}
+
+pub fn dispatch_slash(
+    raw: &str,
+    state: &mut ReplState,
+    agent: &ureq::Agent,
+    commands: &[SlashCommand],
+) -> (LoopControl, String) {
+    let mut parts = raw.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let args = parts.next().unwrap_or("").trim();
+
+    if cmd == "/exit" || cmd == "/quit" {
+        return (LoopControl::Exit, format!("Sampai jumpa dari `{}`!", state.agent_name));
+    }
+    if cmd == "/orchestrator" {
+        let msg = match state.switch_mode("orkes") {
+            Ok(s) => s,
+            Err(e) => format!("Error ({cmd}): {e}"),
+        };
+        return (LoopControl::Continue, msg);
+    }
+    if cmd == "/" || cmd == "/help" || cmd == "/?" {
+        let mut out = format!("Perintah tersedia di `{}`:\n", state.agent_name);
+        for c in commands {
+            out.push_str(&format!("  {:28} {}\n", c.usage, c.description));
+        }
+        return (LoopControl::Continue, out.trim_end().to_string());
+    }
+    if let Some(entry) = commands.iter().find(|c| c.name == cmd) {
+        let msg = match (entry.handler)(args, state, agent) {
+            Ok(s) => s,
+            Err(e) => format!("Error ({cmd}): {e}"),
+        };
+        return (LoopControl::Continue, msg);
+    }
+    (
+        LoopControl::Continue,
+        format!("Perintah tidak dikenal `{cmd}`. Ketik `/` untuk memilih perintah."),
+    )
+}
+
+fn print_banner(state: &ReplState) {
+    if state.no_color {
+        println!("+----------------------------------------------+");
+        println!(
+            "|  {}  •  Harness Agent CLI ({})            |",
+            state.agent_name,
+            std::env::consts::OS
+        );
+        println!("+----------------------------------------------+");
+        println!("  Model : {} ({})", state.cfg.model, state.cfg.api_url);
+        println!(
+            "  Mode  : {} (pilihan cepat: /plan, /build, /orkes)",
+            state.cfg.mode
+        );
+        println!("  Tip   : Ketik '/' untuk langsung memunculkan menu fitur (↑↓ pilih, Enter jalankan)\n");
+    } else {
+        println!("\x1b[1;36m╭──────────────────────────────────────────────╮\x1b[0m");
+        println!(
+            "\x1b[1;36m│\x1b[0m  \x1b[1m{:<10}\x1b[0m •  Harness Agent CLI ({:<6})    \x1b[1;36m│\x1b[0m",
+            state.agent_name,
+            std::env::consts::OS
+        );
+        println!("\x1b[1;36m╰──────────────────────────────────────────────╯\x1b[0m");
+        println!("  Model : \x1b[1m{}\x1b[0m ({})", state.cfg.model, state.cfg.api_url);
+        println!(
+            "  Mode  : \x1b[33m{}\x1b[0m (pilihan cepat: \x1b[36m/plan\x1b[0m, \x1b[36m/build\x1b[0m, \x1b[36m/orkes\x1b[0m)",
+            state.cfg.mode
+        );
+        println!("  Tip   : Ketik \x1b[1;33m/\x1b[0m untuk langsung memunculkan menu fitur (↑↓ pilih, Enter jalankan)\n");
+    }
+}
+
+fn repl_tools_schema() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Baca isi file teks lokal (maks 120 baris).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path file"},
+                        "start_line": {"type": "integer", "description": "Baris awal (1-based)"},
+                        "end_line": {"type": "integer", "description": "Baris akhir (inklusif)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "Lihat daftar file dan folder dalam suatu direktori.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path direktori (default '.')"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_python",
+                "description": "Jalankan kode Python di sandbox (timeout 5 detik) untuk verifikasi hitungan MTK/fisika atau uji kode.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Kode Python yang akan dijalankan"}
+                    },
+                    "required": ["code"]
+                }
+            }
+        }
+    ])
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...\n[dipotong {} byte]", &s[..end], s.len() - end)
+}
+
+fn run_python_sandbox(code: &str, python_bin: &str, timeout_s: f64) -> String {
+    let mut child = match Command::new(python_bin)
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("Error menjalankan `{python_bin}`: {e}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(1.0, 10.0));
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return format!("Error menunggu proses Python: {e}"),
+        }
+    }
+
+    if timed_out {
+        return format!("TIMEOUT: eksekusi Python dihentikan paksa setelah {:.1}s (anti-infinite-loop).", timeout_s);
+    }
+
+    let mut out = String::new();
+    let mut err = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut err);
+    }
+    let combined = match (out.trim().is_empty(), err.trim().is_empty()) {
+        (false, true) => out.trim().to_string(),
+        (true, false) => format!("STDERR:\n{}", err.trim()),
+        (false, false) => format!("{}\nSTDERR:\n{}", out.trim(), err.trim()),
+        (true, true) => "(tidak ada output stdout)".to_string(),
+    };
+    truncate_str(&combined, 4096)
+}
+
+fn execute_repl_tool(name: &str, args_json: &str, python_bin: &str, timeout_s: f64) -> String {
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+    match name {
+        "read_file" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return "Error: parameter `path` wajib diisi.".to_string();
+            };
+            let content = match fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(e) => return format!("Error membaca `{path}`: {e}"),
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let start = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.saturating_sub(1) as usize)
+                .unwrap_or(0)
+                .min(lines.len());
+            let end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).min(lines.len()))
+                .unwrap_or((start + 120).min(lines.len()))
+                .min((start + 120).min(lines.len()));
+            let body: String = lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{}: {}", start + i + 1, l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            truncate_str(&body, 8192)
+        }
+        "list_dir" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let entries = match fs::read_dir(Path::new(path)) {
+                Ok(rd) => rd,
+                Err(e) => return format!("Error membuka direktori `{path}`: {e}"),
+            };
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let mut n = e.file_name().to_string_lossy().to_string();
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        n.push('/');
+                    }
+                    n
+                })
+                .collect();
+            names.sort();
+            let truncated = names.len() > 60;
+            names.truncate(60);
+            if truncated {
+                names.push("... (dipotong 60 entri pertama)".to_string());
+            }
+            if names.is_empty() {
+                "(direktori kosong)".to_string()
+            } else {
+                names.join("\n")
+            }
+        }
+        "run_python" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return "Error: parameter `code` wajib diisi.".to_string();
+            };
+            run_python_sandbox(code, python_bin, timeout_s)
+        }
+        other => format!("Error: tool `{other}` tidak tersedia (tersedia: read_file, list_dir, run_python)."),
+    }
+}
+
+/// Keep history[0] (system) and drop oldest user/assistant turns if char budget is exceeded.
+fn trim_history_to_budget(history: &mut Vec<Message>, max_chars: usize) {
+    let total_chars = |h: &[Message]| -> usize { h.iter().map(|m| m.content.len()).sum() };
+    while history.len() > 3 && total_chars(history) > max_chars {
+        history.remove(1);
+    }
+}
+
+/// Detect and cut runaway repetitive tails (>= 4 consecutive identical blocks of >= 24 bytes).
+fn trim_repetition_loop(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if n < 96 {
+        return text.to_string();
+    }
+    let max_period = (n / 4).min(240);
+    for period in 24..=max_period {
+        let unit = &bytes[n - period..n];
+        let mut reps = 1usize;
+        let mut pos = n - period;
+        while pos >= period && &bytes[pos - period..pos] == unit {
+            reps += 1;
+            pos -= period;
+        }
+        if reps >= 4 {
+            // Keep one copy of the repeated unit and stop cleanly
+            let mut cut = pos + period;
+            while cut < n && !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            return format!(
+                "{}\n[dihentikan otomatis: deteksi pengulangan {}x]",
+                text[..cut].trim_end(),
+                reps
+            );
+        }
+    }
+    text.to_string()
+}
+
+fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
+    state.history.push(Message::text("user", input));
+    trim_history_to_budget(&mut state.history, MAX_HISTORY_CHARS);
+
+    let enable_thinking = state.cfg.mode == "plain" || state.cfg.mode == "plan";
+    let matched_ex = select_repl_exemplar(input, &state.exemplars);
+    let is_4b = state.cfg.model.to_lowercase().contains("4b");
+    let chat_temp = if state.cfg.temperature <= 0.16 {
+        if matched_ex.is_some() || is_4b {
+            0.15
+        } else {
+            0.45
+        }
+    } else {
+        state.cfg.temperature
+    };
+    let mut turn_messages = build_turn_messages(&state.history, matched_ex);
+    let tools = repl_tools_schema();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let no_color = state.no_color;
+    let agent_name = state.agent_name.clone();
+    let model_name = state.cfg.model.clone();
+    let spinner_handle = std::thread::spawn(move || {
+        use std::io::Write;
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let t0 = Instant::now();
+        let mut idx = 0;
+        while rx.try_recv().is_err() {
+            let elapsed = t0.elapsed().as_secs_f32();
+            if no_color {
+                eprint!("\r{} sedang berpikir [{}]... ({:.1}s)\x1b[K", agent_name, model_name, elapsed);
+            } else {
+                eprint!(
+                    "\r\x1b[1;36m{}\x1b[0m \x1b[1m{}\x1b[0m \x1b[2msedang berpikir [{}]... ({:.1}s)\x1b[0m\x1b[K",
+                    frames[idx % frames.len()],
+                    agent_name,
+                    model_name,
+                    elapsed
+                );
+            }
+            let _ = std::io::stderr().flush();
+            std::thread::sleep(Duration::from_millis(80));
+            idx += 1;
+        }
+        eprint!("\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    });
+
+    let mut seen_calls: HashSet<(String, String)> = HashSet::new();
+    let mut tool_logs: Vec<String> = Vec::new();
+    let mut total_tokens: u64 = 0;
+    let mut total_elapsed: f64 = 0.0;
+    let mut last_tps: f64 = 0.0;
+    let mut final_res: Result<String, String> = Err("Tidak ada respons dari LLM".to_string());
+
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let allow_tools = round < MAX_TOOL_ROUNDS;
+        let tools_arg = if allow_tools { Some(&tools) } else { None };
+        match chat_complete_with_tools(agent, &state.cfg, &turn_messages, chat_temp, enable_thinking, tools_arg) {
+            Ok(out) => {
+                total_tokens += out.tokens;
+                total_elapsed += out.elapsed_s;
+                last_tps = out.tps;
+
+                if out.tool_calls.is_empty() || !allow_tools {
+                    let mut clean = if !find_raw_latex_tokens(&out.full_text).is_empty() {
+                        sanitize_latex_prose(&out.full_text)
+                    } else {
+                        out.full_text
+                    };
+                    clean = trim_repetition_loop(&clean);
+                    final_res = Ok(clean);
+                    break;
+                }
+
+                // Append assistant tool-call message
+                turn_messages.push(Message {
+                    role: "assistant".to_string(),
+                    content: out.full_text.clone(),
+                    tool_calls: Some(out.tool_calls.clone()),
+                    tool_call_id: None,
+                });
+
+                let mut duplicate_hit = false;
+                for tc in &out.tool_calls {
+                    let norm_args = tc.function.arguments.trim().to_string();
+                    let sig = (tc.function.name.clone(), norm_args.clone());
+                    let tool_output = if !seen_calls.insert(sig) {
+                        duplicate_hit = true;
+                        tool_logs.push(format!("[anti-loop] {} dipanggil berulang -> dihentikan", tc.function.name));
+                        "Error (anti-loop): tool dan argumen yang sama sudah dipanggil sebelumnya. Langsung berikan jawaban final kepada pengguna.".to_string()
+                    } else {
+                        let res = execute_repl_tool(
+                            &tc.function.name,
+                            &norm_args,
+                            &state.cfg.python_bin,
+                            state.cfg.test_timeout_s,
+                        );
+                        let preview: String = res.lines().next().unwrap_or("").chars().take(60).collect();
+                        tool_logs.push(format!("[tool] {} -> {}", tc.function.name, preview));
+                        res
+                    };
+                    turn_messages.push(Message {
+                        role: "tool".to_string(),
+                        content: tool_output,
+                        tool_calls: None,
+                        tool_call_id: Some(tc.id.clone()),
+                    });
+                }
+
+                if duplicate_hit {
+                    // Force final answer without tools on next iteration
+                    match chat_complete_with_tools(agent, &state.cfg, &turn_messages, chat_temp, false, None) {
+                        Ok(out2) => {
+                            total_tokens += out2.tokens;
+                            total_elapsed += out2.elapsed_s;
+                            last_tps = out2.tps;
+                            let mut clean = if !find_raw_latex_tokens(&out2.full_text).is_empty() {
+                                sanitize_latex_prose(&out2.full_text)
+                            } else {
+                                out2.full_text
+                            };
+                            clean = trim_repetition_loop(&clean);
+                            final_res = Ok(clean);
+                        }
+                        Err(e) => final_res = Err(e),
+                    }
+                    break;
+                }
+            }
+            Err(e) => {
+                final_res = Err(e);
+                break;
+            }
+        }
+    }
+
+    let _ = tx.send(());
+    let _ = spinner_handle.join();
+
+    for line in &tool_logs {
+        if state.no_color {
+            println!("  {line}");
+        } else {
+            println!("  \x1b[2;36m{line}\x1b[0m");
+        }
+    }
+
+    match final_res {
+        Ok(text) => {
+            println!("\n{}", text.trim());
+            if state.no_color {
+                println!(
+                    "[{} tok | {:.2} t/s | {:.1}s]\n",
+                    total_tokens, last_tps, total_elapsed
+                );
+            } else {
+                println!(
+                    "\x1b[2m[{} tok | {:.2} t/s | {:.1}s]\x1b[0m\n",
+                    total_tokens, last_tps, total_elapsed
+                );
+            }
+            state.history.push(Message::text("assistant", text));
+        }
+        Err(e) => {
+            state.history.pop(); // Roll back failed user turn
+            eprintln!("Gagal menghubungi LLM: {e}\n");
+        }
+    }
+}
+
+pub fn run_repl(state: &mut ReplState, agent: &ureq::Agent) {
+    let commands = core_commands();
+    print_banner(state);
+
+    let mut input_history: Vec<String> = Vec::new();
+    loop {
+        let ro_tag = if state.active_mode_info().is_some_and(|m| m.read_only) {
+            "*ro"
+        } else {
+            ""
+        };
+        let prompt_plain = format!("{} [{}{ro_tag}]> ", state.agent_name, state.cfg.mode);
+        let prompt_styled = format!(
+            "\x1b[1;32m{}\x1b[0m \x1b[36m[{}{ro_tag}]\x1b[0m\x1b[1;32m>\x1b[0m ",
+            state.agent_name, state.cfg.mode
+        );
+
+        let active_mode = state.cfg.mode.clone();
+        let modes_snap = state.modes.clone();
+        let active_model = state.cfg.model.clone();
+        let models_snap = state.models.clone();
+        let outcome = read_interactive_line(
+            &prompt_plain,
+            &prompt_styled,
+            |txt| build_slash_options(txt, &active_mode, &modes_snap, &active_model, &models_snap),
+            &input_history,
+            state.no_color,
+        );
+
+        let raw = match outcome {
+            ReadOutcome::Line(s) => s,
+            ReadOutcome::Eof | ReadOutcome::Interrupt => {
+                println!("Sampai jumpa dari `{}`!", state.agent_name);
+                break;
+            }
+        };
+
+        let input = raw.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input_history.last().map(String::as_str) != Some(input) {
+            input_history.push(input.to_string());
+        }
+
+        if input.starts_with('/') {
+            let (ctrl, msg) = dispatch_slash(input, state, agent, &commands);
+            if !msg.is_empty() {
+                println!("{msg}\n");
+            }
+            if ctrl == LoopControl::Exit {
+                break;
+            }
+        } else {
+            handle_chat_turn(input, state, agent);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt_ui::{KeyEvent, PromptState, render_frame};
+    use crate::solver::build_http_agent;
+
+    fn dummy_state() -> ReplState {
+        ReplState::new(
+            "rusdi",
+            SolverConfig {
+                api_url: "http://127.0.0.1:8081/v1/chat/completions".into(),
+                model: "Qwen3.5-9B".into(),
+                api_key: None,
+                python_bin: "python3".into(),
+                mode: "smart".into(),
+                max_iters: 3,
+                temperature: 0.15,
+                max_tokens: 768,
+                test_timeout_s: 5.0,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn slash_help_lists_all_core_commands() {
+        let mut st = dummy_state();
+        let agent = build_http_agent();
+        let cmds = core_commands();
+        let (ctrl, out) = dispatch_slash("/help", &mut st, &agent, &cmds);
+        assert_eq!(ctrl, LoopControl::Continue);
+        for expected in [
+            "/plan", "/build", "/orkes", "/mode", "/modes", "/help", "/status", "/model", "/clear",
+            "/exit",
+        ] {
+            assert!(out.contains(expected), "missing {expected} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn slash_model_and_mode_update_state() {
+        let mut st = dummy_state();
+        let agent = build_http_agent();
+        let cmds = core_commands();
+
+        // /model without args lists available models
+        let (_, list_out) = dispatch_slash("/model", &mut st, &agent, &cmds);
+        assert!(list_out.contains("Qwen3.5-4B"));
+        assert!(list_out.contains("Qwen3.5-9B"));
+
+        // /model with fuzzy shortcut '4b'
+        let (_, m4b) = dispatch_slash("/model 4b", &mut st, &agent, &cmds);
+        assert!(m4b.contains("Qwen3.5-4B"));
+        assert_eq!(st.cfg.model, "Qwen3.5-4B");
+
+        // /model with explicit name
+        let (_, m_out) = dispatch_slash("/model Qwen3.5-14B", &mut st, &agent, &cmds);
+        assert!(m_out.contains("Qwen3.5-14B"));
+        assert_eq!(st.cfg.model, "Qwen3.5-14B");
+
+        let (_, md_out) = dispatch_slash("/mode plain", &mut st, &agent, &cmds);
+        assert!(md_out.contains("plain"));
+        assert_eq!(st.cfg.mode, "plain");
+
+        let (_, bad) = dispatch_slash("/mode turbo", &mut st, &agent, &cmds);
+        assert!(bad.contains("Error"));
+        assert_eq!(st.cfg.mode, "plain");
+    }
+
+    #[test]
+    fn slash_plan_build_orkes_and_custom_mode() {
+        let mut st = dummy_state();
+        let agent = build_http_agent();
+        let cmds = core_commands();
+
+        let (_, out_plan) = dispatch_slash("/plan", &mut st, &agent, &cmds);
+        assert_eq!(st.cfg.mode, "plan");
+        assert!(out_plan.contains("read-only"));
+        assert!(st.history[0].content.contains("PLAN"));
+
+        let (_, out_build) = dispatch_slash("/build", &mut st, &agent, &cmds);
+        assert_eq!(st.cfg.mode, "build");
+        assert!(out_build.contains("build"));
+
+        let (_, out_orkes) = dispatch_slash("/orkes", &mut st, &agent, &cmds);
+        assert_eq!(st.cfg.mode, "orkes");
+        assert!(out_orkes.contains("orkes"));
+        assert!(st.history[0].content.contains("ORKES"));
+
+        let (_, out_custom) = dispatch_slash(
+            "/mode create reviewer Audit keamanan kode",
+            &mut st,
+            &agent,
+            &cmds,
+        );
+        assert_eq!(st.cfg.mode, "reviewer");
+        assert!(out_custom.contains("reviewer"));
+
+        let (_, list_out) = dispatch_slash("/modes", &mut st, &agent, &cmds);
+        for m in ["plan", "build", "orkes", "reviewer"] {
+            assert!(list_out.contains(m), "missing mode {m} in:\n{list_out}");
+        }
+    }
+
+    #[test]
+    fn slash_clear_and_exit_work() {
+        let mut st = dummy_state();
+        st.history.push(Message::text("user", "hi"));
+        let agent = build_http_agent();
+        let cmds = core_commands();
+
+        dispatch_slash("/clear", &mut st, &agent, &cmds);
+        assert_eq!(st.history.len(), 1);
+
+        let (ctrl, _) = dispatch_slash("/exit", &mut st, &agent, &cmds);
+        assert_eq!(ctrl, LoopControl::Exit);
+
+        let (ctrl_u, out_u) = dispatch_slash("/ngawur", &mut st, &agent, &cmds);
+        assert_eq!(ctrl_u, LoopControl::Continue);
+        assert!(out_u.contains("tidak dikenal"));
+    }
+
+    #[test]
+    fn live_slash_dropdown_opens_on_single_slash_and_navigates() {
+        let modes = builtin_modes();
+        let models = vec![
+            "Qwen3.5-4B".to_string(),
+            "Qwen3.5-9B".to_string(),
+        ];
+        let get_opts = |t: &str| build_slash_options(t, "build", &modes, "Qwen3.5-4B", &models);
+        let mut ps = PromptState::new(&[]);
+
+        // Single '/' opens menu immediately
+        assert_eq!(ps.handle_key(KeyEvent::Char('/'), &get_opts), None);
+        assert!(ps.menu_open());
+        let cmds: Vec<&str> = ps.options.iter().map(|o| o.command.as_str()).collect();
+        assert_eq!(&cmds[..4], &["/plan", "/build", "/orkes", "/mode"]);
+
+        let frame = render_frame("rusdi [build]> ", "rusdi [build]> ", &mut ps, 90, 24, false);
+        assert!(frame.contains("/plan") && frame.contains("/orkes") && frame.contains("❯"));
+
+        // Down twice -> /orkes -> Enter selects /orkes immediately
+        assert_eq!(ps.handle_key(KeyEvent::Down, &get_opts), None);
+        assert_eq!(ps.handle_key(KeyEvent::Down, &get_opts), None);
+        assert_eq!(
+            ps.handle_key(KeyEvent::Enter, &get_opts),
+            Some(ReadOutcome::Line("/orkes".to_string()))
+        );
+
+        // Selecting /mode expands to '/mode ' and opens sub-menu
+        let mut ps2 = PromptState::new(&[]);
+        for ch in "/mode".chars() {
+            assert_eq!(ps2.handle_key(KeyEvent::Char(ch), &get_opts), None);
+        }
+        assert_eq!(ps2.handle_key(KeyEvent::Enter, &get_opts), None);
+        assert_eq!(ps2.text(), "/mode ");
+        let sub: Vec<&str> = ps2.options.iter().map(|o| o.command.as_str()).collect();
+        assert!(sub.contains(&"/mode plan"));
+        assert!(sub.contains(&"/mode build"));
+        assert!(sub.contains(&"/mode orkes"));
+
+        // Typing /model immediately surfaces the 2 model options directly by name
+        let opts_model = get_opts("/model");
+        let model_cmds: Vec<&str> = opts_model.iter().map(|o| o.command.as_str()).collect();
+        assert_eq!(model_cmds, vec!["Qwen3.5-4B", "Qwen3.5-9B"]);
+
+        // Selecting /model surfaces the 2 model options in options list
+        let mut ps3 = PromptState::new(&[]);
+        for ch in "/model".chars() {
+            assert_eq!(ps3.handle_key(KeyEvent::Char(ch), &get_opts), None);
+        }
+        assert_eq!(ps3.text(), "/model");
+        let sub_models: Vec<&str> = ps3.options.iter().map(|o| o.command.as_str()).collect();
+        assert!(sub_models.contains(&"Qwen3.5-4B"));
+        assert!(sub_models.contains(&"Qwen3.5-9B"));
+    }
+
+    #[test]
+    fn repl_exemplars_match_and_inject_without_mutating_history() {
+        let exs = load_repl_exemplars();
+        assert!(exs.len() >= 6, "embedded exemplars should load");
+
+        let coin = select_repl_exemplar(
+            "Tiga pedagang membawa koin emas, lalu memberi hingga 2 kali lipat. Berapa koin awal?",
+            &exs,
+        );
+        assert_eq!(coin.map(|e| e.id.as_str()), Some("ex_reverse_conservation"));
+
+        let phys = select_repl_exemplar(
+            "Mobil bergerak dengan kecepatan awal 10 m/s dan percepatan 4 m/s^2, hitung jarak",
+            &exs,
+        );
+        assert_eq!(phys.map(|e| e.id.as_str()), Some("ex_physics_kinematics_energy"));
+
+        assert!(select_repl_exemplar("halo apa kabar", &exs).is_none());
+
+        let mut st = dummy_state();
+        st.history.push(Message::text("user", "Berapa koin awal?"));
+        let orig_sys = st.history[0].content.clone();
+        let turn_msgs = build_turn_messages(&st.history, coin);
+        // System prompt stays untouched (KV-cache friendly); hint attaches only to last user message copy
+        assert_eq!(turn_msgs[0].content, orig_sys);
+        assert!(turn_msgs.last().unwrap().content.contains("Total koin T selalu kekal"));
+        assert!(!st.history.last().unwrap().content.contains("Total koin T"));
+    }
+
+    #[test]
+    fn raw_latex_detector_flags_latex_and_passes_ascii() {
+        assert!(!find_raw_latex_tokens(r"Andi: \boxed{39}").is_empty());
+        assert!(!find_raw_latex_tokens(r"v = u + a \times t").is_empty());
+        assert!(!find_raw_latex_tokens(r"$$s = \frac{1}{2}at^2$$").is_empty());
+        assert!(!find_raw_latex_tokens("Total = $24 + 24 = 48$").is_empty());
+        assert!(find_raw_latex_tokens("v = u + a*t = 34 m/s, s = 0.5*a*t^2 = 132 m").is_empty());
+        assert!(find_raw_latex_tokens("echo $HOME and $USER").is_empty());
+        assert!(find_raw_latex_tokens("```bash\necho $a+$b\n```").is_empty());
+
+        let cleaned = sanitize_latex_prose(
+            "Andi = $\\boxed{39}$, $v = 21 \\times 2 = 42$, $$H = \\frac{900}{20}$$\n```bash\necho $a+$b\n```",
+        );
+        assert_eq!(
+            cleaned,
+            "Andi = 39, v = 21 * 2 = 42, H = (900)/(20)\n```bash\necho $a+$b\n```"
+        );
+    }
+
+    #[test]
+    fn repl_tools_execute_python_files_and_block_shell_and_infinite_loop() {
+        // Exact Python calculation
+        let calc = execute_repl_tool("run_python", r#"{"code":"print(98765 * 43210)"}"#, "python3", 3.0);
+        assert_eq!(calc, "4267635650");
+
+        // Infinite loop in Python must be killed cleanly by watchdog
+        let inf = execute_repl_tool("run_python", r#"{"code":"while True: pass"}"#, "python3", 1.0);
+        assert!(inf.contains("TIMEOUT"), "expected timeout, got: {inf}");
+
+        // Shell tool must NOT be exposed
+        let no_shell = execute_repl_tool("run_shell", r#"{"cmd":"ls"}"#, "python3", 3.0);
+        assert!(no_shell.contains("tidak tersedia"), "got: {no_shell}");
+
+        // list_dir and read_file error path
+        let dir_out = execute_repl_tool("list_dir", r#"{"path":"."}"#, "python3", 3.0);
+        assert!(dir_out.contains("Cargo.toml"), "expected Cargo.toml in:\n{dir_out}");
+        let missing = execute_repl_tool("read_file", r#"{"path":"/nonexistent_rusdi_file_xyz"}"#, "python3", 3.0);
+        assert!(missing.contains("Error membaca"));
+    }
+
+    #[test]
+    fn anti_loop_repetition_and_history_budget_guards_work() {
+        let normal = "Hasil akhir: v = 34 m/s, s = 132 m.";
+        assert_eq!(trim_repetition_loop(normal), normal);
+
+        let chunk = "Langkah ulang yang sama persis.\n";
+        let looped = format!("Pembuka.\n{}", chunk.repeat(6));
+        let cut = trim_repetition_loop(&looped);
+        assert!(cut.contains("dihentikan otomatis: deteksi pengulangan 6x"), "got: {cut}");
+        assert!(cut.len() < looped.len());
+
+        let mut h = vec![
+            Message::text("system", "SYS"),
+            Message::text("user", "a".repeat(100)),
+            Message::text("assistant", "b".repeat(100)),
+            Message::text("user", "c".repeat(100)),
+            Message::text("assistant", "d".repeat(100)),
+        ];
+        trim_history_to_budget(&mut h, 250);
+        assert_eq!(h[0].role, "system");
+        assert!(h.len() <= 3);
+        assert_eq!(h.last().unwrap().content, "d".repeat(100));
+    }
+}

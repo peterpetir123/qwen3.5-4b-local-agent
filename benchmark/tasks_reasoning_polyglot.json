@@ -1,0 +1,108 @@
+[
+  {
+    "id": "logic_01_three_merchants",
+    "category": "logic",
+    "verifier": "math_text",
+    "prompt": "Tiga pedagang (Andi, Budi, dan Caca) masing-masing membawa koin emas. Pertama, Andi memberi ke Budi dan Caca sehingga koin mereka menjadi 2 kali lipat. Kedua, Budi memberi ke Andi dan Caca sehingga koin mereka menjadi 2 kali lipat. Ketiga, Caca memberi ke Andi dan Budi sehingga koin mereka menjadi 2 kali lipat. Di akhir, ketiganya masing-masing memegang 24 koin. Berapa koin awal masing-masing? Tulis baris terakhir dalam format `Jawaban: Andi = ..., Budi = ..., Caca = ...`.",
+    "expected_numbers": ["39", "21", "12"]
+  },
+  {
+    "id": "math_01_spldv",
+    "category": "math",
+    "verifier": "math_text",
+    "prompt": "Selesaikan sistem persamaan linear berikut tanpa menggunakan LaTeX:\n3x + 2y = 29\n5x - y = 31\nBerapa nilai x dan y? Akhiri dengan baris `Jawaban: x = ..., y = ...`.",
+    "expected_numbers": ["7", "4"]
+  },
+  {
+    "id": "math_02_modular",
+    "category": "math",
+    "verifier": "math_text",
+    "prompt": "Berapa sisa pembagian 5^7 oleh 13? Tulis langkah bertahap tanpa LaTeX (tanpa \\pmod atau \\boxed) dan akhiri dengan baris `Jawaban: ...`.",
+    "expected_numbers": ["8"]
+  },
+  {
+    "id": "physics_01_glbb",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Sebuah mobil bergerak lurus dengan kecepatan awal 10 m/s dan percepatan tetap 4 m/s^2 selama 6 s. Hitung kecepatan akhir (v) dan jarak tempuh (s) tanpa sintaks LaTeX. Akhiri dengan `Jawaban: v = ... m/s, s = ... m`.",
+    "expected_numbers": ["34", "132"]
+  },
+  {
+    "id": "physics_02_vertical",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Sebuah bola dilempar vertikal ke atas dengan kecepatan awal 30 m/s (g = 10 m/s^2, abaikan hambatan udara). Berapa tinggi maksimum H dan total waktu naik-turun sampai kembali ke tangan? Tulis rumus dalam teks biasa tanpa LaTeX dan akhiri dengan `Jawaban: H = ... m, t = ... s`.",
+    "expected_numbers": ["45", "6"]
+  },
+  {
+    "id": "physics_03_circuit",
+    "category": "physics",
+    "verifier": "math_text",
+    "prompt": "Tiga resistor 2 ohm, 4 ohm, dan 6 ohm disusun seri pada sumber tegangan 36 V. Hitung arus rangkaian (I) dan daya total (P) tanpa LaTeX. Akhiri dengan `Jawaban: I = ... A, P = ... W`.",
+    "expected_numbers": ["3", "108"]
+  },
+  {
+    "id": "code_01_python",
+    "category": "python",
+    "verifier": "python",
+    "prompt": "Tulis fungsi Python `second_largest(nums: list[int]) -> int | None` yang mengembalikan bilangan unik terbesar kedua dari list, atau `None` jika jumlah nilai unik kurang dari 2. Keluarkan dalam satu blok ```python ... ```.",
+    "tests": "assert second_largest([10, 20, 20, 5]) == 10\nassert second_largest([7, 7, 7]) is None\nassert second_largest([-5, -2, -9]) == -5\nassert second_largest([]) is None"
+  },
+  {
+    "id": "code_02_rust",
+    "category": "rust",
+    "verifier": "rust",
+    "prompt": "Tulis program Rust lengkap (`fn main()`) tanpa crate eksternal yang menghitung jumlah bilangan genap dalam array `[3, 8, 11, 14, 2, 7]` dan mencetak hanya angkanya saja ke stdout (harus mencetak `24`). Keluarkan dalam satu blok ```rust ... ```.",
+    "expected_stdout": "24"
+  },
+  {
+    "id": "code_03_c",
+    "category": "c",
+    "verifier": "c",
+    "prompt": "Tulis program bahasa C lengkap (`#include <stdio.h>`, `int main(void)`) yang menghitung faktorial dari 6 dan mencetak hanya angkanya saja ke stdout (harus mencetak `720`). Keluarkan dalam satu blok ```c ... ```.",
+    "expected_stdout": "720"
+  },
+  {
+    "id": "code_04_go",
+    "category": "go",
+    "verifier": "go",
+    "prompt": "Tulis program Go lengkap (`package main`, `func main()`) yang membalik string `\"qwen35\"` dan mencetak hasilnya ke stdout (harus mencetak `53newq`). Keluarkan dalam satu blok ```go ... ```.",
+    "expected_stdout": "53newq"
+  },
+  {
+    "id": "code_05_java",
+    "category": "java",
+    "verifier": "java",
+    "prompt": "Tulis program Java lengkap (`public class Main` dengan `public static void main(String[] args)`) yang menghitung bilangan Fibonacci ke-10 (dengan F(0)=0, F(1)=1, sehingga F(10)=55) dan mencetak hanya angkanya ke stdout. Keluarkan dalam satu blok ```java ... ```.",
+    "expected_stdout": "55"
+  },
+  {
+    "id": "code_06_javascript",
+    "category": "javascript",
+    "verifier": "javascript",
+    "prompt": "Tulis skrip JavaScript (Node.js) yang menjumlahkan harga semua item pada array `[{name:'a',price:12},{name:'b',price:28},{name:'c',price:15}]` lalu mencetak hanya totalnya ke stdout (`55`). Keluarkan dalam satu blok ```javascript ... ```.",
+    "expected_stdout": "55"
+  },
+  {
+    "id": "code_07_html",
+    "category": "html",
+    "verifier": "html",
+    "prompt": "Buat halaman HTML5 sederhana yang valid berisi `<!DOCTYPE html>`, `<html>`, `<head><title>Qwen Lab</title></head>`, dan `<body>` dengan satu `<h1>`, satu `<form>`, dan satu `<button>` bertuliskan `Submit`. Keluarkan dalam satu blok ```html ... ```.",
+    "required_tags": ["html", "head", "title", "body", "h1", "form", "button"]
+  },
+  {
+    "id": "code_08_json",
+    "category": "json",
+    "verifier": "json",
+    "prompt": "Buat objek JSON valid yang merepresentasikan konfigurasi model dengan key persis: `\"model\"` (string `\"Qwen3.5-4B\"`), `\"quant\"` (string `\"Q4_K_M\"`), `\"context\"` (integer `4096`), dan `\"languages\"` (array berisi `\"python\"`, `\"rust\"`, `\"go\"`). Keluarkan dalam satu blok ```json ... ```.",
+    "expected_json": {"model": "Qwen3.5-4B", "quant": "Q4_K_M", "context": 4096, "languages": ["python", "rust", "go"]}
+  },
+  {
+    "id": "code_09_sql",
+    "category": "sql",
+    "verifier": "sql",
+    "prompt": "Diberikan tabel SQLite `orders(id INTEGER, customer TEXT, amount INTEGER)`. Tulis SATU query SQL `SELECT` untuk menampilkan `customer` dan total `amount` (alias `total`) hanya untuk customer dengan total `amount > 100`, diurutkan dari `total` terbesar. Keluarkan dalam satu blok ```sql ... ```.",
+    "setup_sql": "CREATE TABLE orders(id INTEGER, customer TEXT, amount INTEGER); INSERT INTO orders VALUES (1,'Andi',60),(2,'Budi',40),(3,'Andi',90),(4,'Caca',200),(5,'Budi',50);",
+    "expected_rows": [["Caca", 200], ["Andi", 150]]
+  }
+]
